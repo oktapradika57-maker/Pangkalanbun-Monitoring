@@ -71,7 +71,6 @@ DEFAULT_SPREADSHEET_URL = (
     "1m0oYfAL5J8pqw5tLZApxaq0p_d50_lqVDZY_kGlrqFI/edit"
 )
 
-# Preset Shift HD (nama + no HP bisa langsung diisi/diedit di bar atas)
 HD_PRESETS = {
     "HD 1": "",
     "HD 2": "",
@@ -184,7 +183,15 @@ def append_tab_rows(sh, tab_name, df, ordered_cols=None):
     ws.append_rows(df_clean.values.tolist(), value_input_option="USER_ENTERED")
 
 
-# --- HELPER FORMAT DURASI, HUB, TECH, & CLASS ---
+# --- HELPER AMAN ANTI-ERROR ---
+def safe_col_sum(df_in, col_name, default_per_row=0):
+    if df_in is None or df_in.empty:
+        return 0
+    if col_name not in df_in.columns:
+        return int(len(df_in) * default_per_row)
+    return int(pd.to_numeric(df_in[col_name], errors="coerce").fillna(default_per_row).sum())
+
+
 def fmt_duration_wa(hours_val):
     try:
         total_min = int(round(float(hours_val) * 60))
@@ -224,6 +231,8 @@ def detect_tech(sd_sub, cd_sub):
 
 
 def count_class_summary(df_sub):
+    if df_sub.empty or "Site_Class" not in df_sub.columns:
+        return "(D: 0, P: 0, G: 0, S: 0, B: 0)"
     cls = df_sub["Site_Class"].astype(str).str.upper().str.strip()
     d = int((cls == "DIAMOND").sum())
     p = int((cls == "PLATINUM").sum())
@@ -262,7 +271,6 @@ def diagnose_site_alarm(service, sd_alarms_set, cd_alarms_set, ev_alarms_set):
     has_low_batt = any("low batt" in a for a in ev_lower)
 
     if service == "Site Down":
-        # RULE 1: Input power-off di Enva + 2 alarm Site Down (ME broken & Abis broken) => PASTI POWER
         if has_input_off:
             extra_notes = []
             if has_genset_fail:
@@ -278,7 +286,6 @@ def diagnose_site_alarm(service, sd_alarms_set, cd_alarms_set, ev_alarms_set):
                 return "Power", f"Confirmed Power Down (Input Power-Off + Abis & ME Broken){extra_str}"
             return "Power", f"Power Down (Input Power-Off){extra_str}"
 
-        # RULE 2: Tidak ada Input power-off di Enva
         if has_genset_fail:
             return "Power", "Power Down — Genset Gagal Running (Tanpa Input Power-Off)"
         if has_genset_run:
@@ -290,13 +297,11 @@ def diagnose_site_alarm(service, sd_alarms_set, cd_alarms_set, ev_alarms_set):
         if has_low_batt:
             return "Power", "Indikasi Power — Low Batt (No Input Power-Off)"
 
-        # RULE 3: Hanya alarm ME broken & Abis broken tanpa Input power-off di Enva => TRANSMISI / IMPACT
         if has_both_sd:
             return "Transmission", "Transmisi / Impact (Abis & ME Broken, No Input Power-Off)"
         return "Transmission", "Transmisi / Impact (No Input Power-Off)"
 
     elif service == "Cell Down":
-        # Pure Cell Down: analisa gabungan Cell Down + Enva
         if has_input_off:
             return "Power", "Cell Down + Input Power-Off (Indikasi Power/Rectifier)"
         if has_genset_fail:
@@ -312,7 +317,6 @@ def diagnose_site_alarm(service, sd_alarms_set, cd_alarms_set, ev_alarms_set):
         return "Radio", "Cell Down Murni (Cek Radio/RRU/Modul)"
 
     else:
-        # Enva Only (Preventive Power Monitoring)
         notes = []
         if has_input_off:
             notes.append("Input Power-Off (Kritis)")
@@ -564,7 +568,6 @@ def correlate_alarms(uploaded_files, master_df, prev_active_df, hd_user):
 
     res["Hub_Status"] = res["Simpul"].apply(simpul_to_hub)
 
-    # Tabel detail ENVA per baris alarm (untuk WA Summary ENVA terpisah per jenis alarm)
     enva_detail_df = pd.DataFrame()
     if not ev.empty:
         ev_c = ev.copy()
@@ -601,26 +604,30 @@ def correlate_alarms(uploaded_files, master_df, prev_active_df, hd_user):
 
 
 def enrich_loaded_active(active_df, master_df):
-    """Lengkapi kolom bantu (Simpul, Hub_Status, Diagnosa_Alarm) jika data diambil dari Google Sheets."""
-    if active_df.empty:
-        return active_df
+    """Lengkapi kolom bantu secara aman agar tidak pernah terjadi KeyError / AttributeError."""
+    if active_df is None or active_df.empty:
+        return pd.DataFrame()
     df = active_df.copy()
-    if "Simpul" not in df.columns and not master_df.empty and "Site_ID" in master_df.columns and "Simpul" in master_df.columns:
-        s_map = master_df.drop_duplicates("Site_ID").set_index("Site_ID")["Simpul"].to_dict()
-        df["Simpul"] = df["Site_ID"].map(s_map).fillna("END SITE")
-    elif "Simpul" not in df.columns:
-        df["Simpul"] = "END SITE"
-    df["Hub_Status"] = df["Simpul"].apply(simpul_to_hub)
+    if "Simpul" not in df.columns:
+        if master_df is not None and not master_df.empty and "Site_ID" in master_df.columns and "Simpul" in master_df.columns:
+            s_map = master_df.drop_duplicates("Site_ID").set_index("Site_ID")["Simpul"].to_dict()
+            df["Simpul"] = df["Site_ID"].map(s_map).fillna("END SITE")
+        else:
+            df["Simpul"] = "END SITE"
+    if "Hub_Status" not in df.columns:
+        df["Hub_Status"] = df["Simpul"].apply(simpul_to_hub)
     if "Tech" not in df.columns:
         df["Tech"] = "4G,2G"
     if "SD_NE_Count" not in df.columns:
         df["SD_NE_Count"] = 2
+    if "CD_Cell_Count" not in df.columns:
+        df["CD_Cell_Count"] = 0
     if "Diagnosa_Alarm" not in df.columns:
         diags = []
         for _, r in df.iterrows():
-            sd_s = set(str(r.get("SD_Alarms", "")).split("; ")) - {"", "-"}
-            cd_s = set(str(r.get("CD_Alarms_All", "")).split("; ")) - {"", "-"}
-            ev_s = set(str(r.get("Enva_Alarms", "")).split("; ")) - {"", "-"}
+            sd_s = set(str(r.get("SD_Alarms", "")).split("; ")) - {"", "-", "nan", "None"}
+            cd_s = set(str(r.get("CD_Alarms_All", "")).split("; ")) - {"", "-", "nan", "None"}
+            ev_s = set(str(r.get("Enva_Alarms", "")).split("; ")) - {"", "-", "nan", "None"}
             _, d_txt = diagnose_site_alarm(r.get("Service_Status", "Site Down"), sd_s, cd_s, ev_s)
             diags.append(d_txt)
         df["Diagnosa_Alarm"] = diags
@@ -671,8 +678,8 @@ def build_wa_enva(enva_df, active_df, area_filter, hub_filter, pic_header, upd_t
         return f"Tidak ada alarm ENVA aktif untuk filter ({area_filter} / {hub_filter})."
 
     uniq_sites = sub.drop_duplicates("Site_ID")
-    hub_cnt = int((uniq_sites["Hub_Status"] == "Hub site").sum())
-    nonhub_cnt = int((uniq_sites["Hub_Status"] != "Hub site").sum())
+    hub_cnt = int((uniq_sites["Hub_Status"] == "Hub site").sum()) if "Hub_Status" in uniq_sites.columns else 0
+    nonhub_cnt = len(uniq_sites) - hub_cnt
     scope_lbl = "Hubsite" if hub_filter == "Hub Site Saja" else area_filter
 
     lines = [
@@ -738,10 +745,10 @@ def build_wa_site_down(active_df, area_filter, sub_cluster_filter, prio_filter, 
         return f"Date : {date_str}\nTime : {time_str} WIB\nPIC : {pic_header}\n------------------------------------------------------\n✅ Tidak ada Site Down aktif ({area_filter})."
 
     sub["dur_num"] = pd.to_numeric(sub["Duration_Hours"], errors="coerce").fillna(0)
-    total_ne = int(pd.to_numeric(sub.get("SD_NE_Count", 2), errors="coerce").fillna(2).sum())
-    total_cell = int(pd.to_numeric(sub.get("CD_Cell_Count", 0), errors="coerce").fillna(0).sum())
-    hub_cnt = int((sub["Hub_Status"] == "Hub site").sum())
-    nonhub_cnt = int((sub["Hub_Status"] != "Hub site").sum())
+    total_ne = safe_col_sum(sub, "SD_NE_Count", default_per_row=2)
+    total_cell = safe_col_sum(sub, "CD_Cell_Count", default_per_row=0)
+    hub_cnt = int((sub["Hub_Status"] == "Hub site").sum()) if "Hub_Status" in sub.columns else 0
+    nonhub_cnt = len(sub) - hub_cnt
 
     pwr_cnt = int((sub["RCA"].astype(str).str.lower() == "power").sum())
     trm_cnt = int((sub["RCA"].astype(str).str.lower() == "transmission").sum())
@@ -770,8 +777,8 @@ def build_wa_site_down(active_df, area_filter, sub_cluster_filter, prio_filter, 
         if b_df.empty:
             continue
         b_df = b_df.sort_values("dur_num", ascending=False)
-        b_ne = int(pd.to_numeric(b_df.get("SD_NE_Count", 2), errors="coerce").fillna(2).sum())
-        b_cell = int(pd.to_numeric(b_df.get("CD_Cell_Count", 0), errors="coerce").fillna(0).sum())
+        b_ne = safe_col_sum(b_df, "SD_NE_Count", default_per_row=2)
+        b_cell = safe_col_sum(b_df, "CD_Cell_Count", default_per_row=0)
         lines.append(f"*{b_title}* - _({len(b_df)} Sites, {b_ne} NE, {b_cell} Cell)_")
         for _, r in b_df.iterrows():
             tech = r.get("Tech", "4G,2G")
@@ -810,9 +817,9 @@ def build_wa_cell_down(active_df, area_filter, sub_cluster_filter, prio_filter, 
         return f"Date : {date_str}\nTime : {time_str} WIB\nPIC : {pic_header}\n------------------------------------------------------\n✅ Tidak ada Pure Cell Down aktif ({area_filter})."
 
     sub["dur_num"] = pd.to_numeric(sub["Duration_Hours"], errors="coerce").fillna(0)
-    total_cell = int(pd.to_numeric(sub.get("CD_Cell_Count", 0), errors="coerce").fillna(0).sum())
-    hub_cnt = int((sub["Hub_Status"] == "Hub site").sum())
-    nonhub_cnt = int((sub["Hub_Status"] != "Hub site").sum())
+    total_cell = safe_col_sum(sub, "CD_Cell_Count", default_per_row=0)
+    hub_cnt = int((sub["Hub_Status"] == "Hub site").sum()) if "Hub_Status" in sub.columns else 0
+    nonhub_cnt = len(sub) - hub_cnt
 
     lines = [
         f"Date : {date_str}",
@@ -837,7 +844,7 @@ def build_wa_cell_down(active_df, area_filter, sub_cluster_filter, prio_filter, 
         if b_df.empty:
             continue
         b_df = b_df.sort_values("dur_num", ascending=False)
-        b_cell = int(pd.to_numeric(b_df.get("CD_Cell_Count", 0), errors="coerce").fillna(0).sum())
+        b_cell = safe_col_sum(b_df, "CD_Cell_Count", default_per_row=0)
         lines.append(f"*{b_title}* - _({len(b_df)} Sites, {b_cell} Cell)_")
         for _, r in b_df.iterrows():
             cls_u = str(r.get("Site_Class", "-")).upper()
@@ -1060,9 +1067,8 @@ with tab_up:
             st.session_state["last_file_sig"] = file_sig
             st.toast(f"Berhasil korelasi {len(corr_df)} site dari {len(files)} file alarm!", icon="✅")
 
-    work_df = st.session_state.get("draft_df")
-    if work_df is None:
-        work_df = enrich_loaded_active(prev_active_df, master_df)
+    raw_work = st.session_state.get("draft_df")
+    work_df = enrich_loaded_active(raw_work if raw_work is not None else prev_active_df, master_df)
 
     if work_df.empty:
         st.info("Belum ada data alarm aktif. Drop 6 file Excel alarm di atas (dan pastikan Master Data sudah ter-sync di tab 4️⃣).")
@@ -1234,9 +1240,8 @@ with tab_up:
 
 # ---------- TAB 2: CAPTURE SUMMARY & 3 BROADCAST WA TERPISAH ----------
 with tab_bc:
-    b_df = st.session_state.get("draft_df")
-    if b_df is None:
-        b_df = enrich_loaded_active(prev_active_df, master_df)
+    raw_b = st.session_state.get("draft_df")
+    b_df = enrich_loaded_active(raw_b if raw_b is not None else prev_active_df, master_df)
     enva_det = st.session_state.get("enva_detail_df", pd.DataFrame())
 
     if b_df.empty:
