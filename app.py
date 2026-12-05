@@ -30,7 +30,7 @@ st.markdown(
         .block-container {
             padding-top: 1.1rem;
             padding-bottom: 2rem;
-            max-width: 1420px;
+            max-width: 1440px;
         }
         .kpi-card {
             background: #ffffff;
@@ -70,6 +70,14 @@ DEFAULT_SPREADSHEET_URL = (
     "https://docs.google.com/spreadsheets/d/"
     "1m0oYfAL5J8pqw5tLZApxaq0p_d50_lqVDZY_kGlrqFI/edit"
 )
+
+# Preset Shift HD (nama + no HP bisa langsung diisi/diedit di bar atas)
+HD_PRESETS = {
+    "HD 1": "",
+    "HD 2": "",
+    "HD 3": "",
+    "HD 4": "",
+}
 
 ORDERED_ACTIVE_COLS = [
     "Update_Timestamp", "Update_Date", "Area", "Site_ID", "Site_Name",
@@ -176,6 +184,172 @@ def append_tab_rows(sh, tab_name, df, ordered_cols=None):
     ws.append_rows(df_clean.values.tolist(), value_input_option="USER_ENTERED")
 
 
+# --- HELPER FORMAT DURASI, HUB, TECH, & CLASS ---
+def fmt_duration_wa(hours_val):
+    try:
+        total_min = int(round(float(hours_val) * 60))
+    except Exception:
+        return "0:00"
+    if total_min < 0:
+        total_min = 0
+    days, rem_min = divmod(total_min, 1440)
+    hrs, mins = divmod(rem_min, 60)
+    if days > 0:
+        return f"{days}d{hrs}:{mins:02d}"
+    return f"{hrs}:{mins:02d}"
+
+
+def simpul_to_hub(simpul_val):
+    s = str(simpul_val).upper().strip()
+    if s in ["SIMPUL BESAR", "SIMPUL MEDIUM", "SIMPUL KECIL"] or ("SIMPUL" in s and "END" not in s):
+        return "Hub site"
+    return "Non Hub site"
+
+
+def detect_tech(sd_sub, cd_sub):
+    techs = []
+    all_txt = " ".join(
+        sd_sub["Alarm Name"].astype(str).tolist()
+        + sd_sub["Alarm Source"].astype(str).tolist()
+        + cd_sub["Alarm Name"].astype(str).tolist()
+        + cd_sub["Alarm Source"].astype(str).tolist()
+    ).upper()
+    if "5G" in all_txt or "NR" in all_txt:
+        techs.append("5G")
+    if "LTE" in all_txt or "M41" in all_txt or "MD0" in all_txt or "MD1" in all_txt or "ME IS BROKEN" in all_txt:
+        techs.append("4G")
+    if "ABIS" in all_txt or "MG0" in all_txt or "MG1" in all_txt or "M21" in all_txt:
+        techs.append("2G")
+    return ",".join(techs) if techs else "4G,2G"
+
+
+def count_class_summary(df_sub):
+    cls = df_sub["Site_Class"].astype(str).str.upper().str.strip()
+    d = int((cls == "DIAMOND").sum())
+    p = int((cls == "PLATINUM").sum())
+    g = int((cls == "GOLD").sum())
+    s = int((cls == "SILVER").sum())
+    b = int((cls == "BRONZE").sum())
+    return f"(D: {d}, P: {p}, G: {g}, S: {s}, B: {b})"
+
+
+def rca_short_code(rca_val):
+    r = str(rca_val).lower().strip()
+    if "power" in r:
+        return "PWR"
+    if "trans" in r:
+        return "TRM"
+    if "radio" in r:
+        return "RAD"
+    if "3rd" in r:
+        return "3RD"
+    return "OTH"
+
+
+# --- MESIN DIAGNOSA VALID: KORELASI SITE DOWN vs ENVA vs CELL DOWN ---
+def diagnose_site_alarm(service, sd_alarms_set, cd_alarms_set, ev_alarms_set):
+    sd_lower = {str(a).lower().strip() for a in sd_alarms_set}
+    ev_lower = {str(a).lower().strip() for a in ev_alarms_set}
+
+    has_me_broken = any("server and the me is broken" in a for a in sd_lower)
+    has_abis_broken = any("abis control link broken" in a for a in sd_lower)
+    has_both_sd = has_me_broken and has_abis_broken
+
+    has_input_off = any("input power-off" in a or "input power off" in a for a in ev_lower)
+    has_mains_fail = any(a == "mains fail" or ("mains fail" in a and "not_mains" not in a) for a in ev_lower)
+    has_genset_fail = any("genset fail" in a for a in ev_lower)
+    has_genset_run = any("genset running" in a for a in ev_lower)
+    has_low_batt = any("low batt" in a for a in ev_lower)
+
+    if service == "Site Down":
+        # RULE 1: Input power-off di Enva + 2 alarm Site Down (ME broken & Abis broken) => PASTI POWER
+        if has_input_off:
+            extra_notes = []
+            if has_genset_fail:
+                extra_notes.append("Genset Gagal Running")
+            elif has_genset_run:
+                extra_notes.append("Genset Running")
+            if has_mains_fail:
+                extra_notes.append("Mains Fail")
+            if has_low_batt:
+                extra_notes.append("Low Batt")
+            extra_str = f" ({', '.join(extra_notes)})" if extra_notes else ""
+            if has_both_sd:
+                return "Power", f"Confirmed Power Down (Input Power-Off + Abis & ME Broken){extra_str}"
+            return "Power", f"Power Down (Input Power-Off){extra_str}"
+
+        # RULE 2: Tidak ada Input power-off di Enva
+        if has_genset_fail:
+            return "Power", "Power Down — Genset Gagal Running (Tanpa Input Power-Off)"
+        if has_genset_run:
+            return "Transmission", "Transmisi / Impact (Genset Running, No Input Power-Off)"
+        if has_mains_fail and has_low_batt:
+            return "Power", "Indikasi Power — Pemadaman & Low Batt (No Input Power-Off)"
+        if has_mains_fail:
+            return "Power", "Indikasi Power — Mains Fail / Pemadaman (No Input Power-Off)"
+        if has_low_batt:
+            return "Power", "Indikasi Power — Low Batt (No Input Power-Off)"
+
+        # RULE 3: Hanya alarm ME broken & Abis broken tanpa Input power-off di Enva => TRANSMISI / IMPACT
+        if has_both_sd:
+            return "Transmission", "Transmisi / Impact (Abis & ME Broken, No Input Power-Off)"
+        return "Transmission", "Transmisi / Impact (No Input Power-Off)"
+
+    elif service == "Cell Down":
+        # Pure Cell Down: analisa gabungan Cell Down + Enva
+        if has_input_off:
+            return "Power", "Cell Down + Input Power-Off (Indikasi Power/Rectifier)"
+        if has_genset_fail:
+            return "Power", "Cell Down + Genset Gagal Running"
+        if has_mains_fail and has_low_batt:
+            return "Power", "Cell Down + Mains Fail & Low Batt (Baterai Kritis)"
+        if has_mains_fail:
+            return "Power", "Cell Down + Mains Fail (Pemadaman, Backup Baterai)"
+        if has_low_batt:
+            return "Power", "Cell Down + Low Batt"
+        if has_genset_run:
+            return "Radio", "Cell Down (Genset Running — Cek Radio/RRU)"
+        return "Radio", "Cell Down Murni (Cek Radio/RRU/Modul)"
+
+    else:
+        # Enva Only (Preventive Power Monitoring)
+        notes = []
+        if has_input_off:
+            notes.append("Input Power-Off (Kritis)")
+        if has_genset_fail:
+            notes.append("Genset Gagal Running")
+        if has_genset_run:
+            notes.append("Genset Sedang Running")
+        if has_mains_fail and has_low_batt:
+            notes.append("Pemadaman — Baterai Kritis (Low Batt)")
+        elif has_mains_fail:
+            notes.append("Pemadaman — Masih Backup Baterai")
+        elif has_low_batt:
+            notes.append("Baterai Low Batt")
+        if not notes:
+            notes.append(", ".join(sorted(ev_alarms_set)) if ev_alarms_set else "Alarm Enva")
+        return "Power", " | ".join(notes)
+
+
+def describe_single_enva_alarm(alarm_name, site_is_down=False):
+    al = str(alarm_name).lower().strip()
+    if "input power-off" in al or "input power off" in al:
+        return "Power Down (Site Down)" if site_is_down else "Input Power-Off (Kritis)"
+    if "genset fail" in al:
+        return "Genset Gagal Running"
+    if "genset running" in al:
+        return "Genset Sedang Running"
+    if al == "mains fail" or ("mains fail" in al and "not_mains" not in al):
+        return "Pemadaman (Site Down)" if site_is_down else "Pemadaman — Masih Backup Baterai"
+    if "low batt" in al:
+        return "Baterai Kritis / Low Batt"
+    if "rect" in al:
+        return "Module Rectifier Fail"
+    if "temp" in al:
+        return "High Temperature"
+    return str(alarm_name)
+
+
 # --- PARSER MASTER DATA & KORELASI ALARM ---
 def parse_master_excel(uploaded_file):
     xls = pd.ExcelFile(uploaded_file)
@@ -260,6 +434,8 @@ def correlate_alarms(uploaded_files, master_df, prev_active_df, hd_user):
     update_date = now_wib.strftime("%Y-%m-%d")
 
     all_sites = sorted(set(sd["Site ID"]) | set(cd["Site ID"]) | set(ev["Site ID"]))
+    sd_site_set = set(sd["Site ID"])
+
     prev_map = {}
     if not prev_active_df.empty and "Site_ID" in prev_active_df.columns:
         prev_map = (
@@ -288,14 +464,18 @@ def correlate_alarms(uploaded_files, master_df, prev_active_df, hd_user):
             area_file = s_ev["Area_File"].iloc[0]
 
         dur_hrs = round((now_wib - down_time).total_seconds() / 3600.0, 2) if pd.notna(down_time) else 0.0
-        sd_alarms = "; ".join(sorted(s_sd["Alarm Name"].dropna().unique()))
-        # Cell Down: tampilkan SEMUA alarm dalam 1 site beserta jumlah cell
+
+        sd_set = set(s_sd["Alarm Name"].dropna().unique())
+        cd_set = set(s_cd["Alarm Name"].dropna().unique())
+        ev_set = set(s_ev["Alarm Name"].dropna().unique())
+
+        sd_alarms = "; ".join(sorted(sd_set))
         cd_alarms = (
             "; ".join([f"{k} ({v}x)" for k, v in s_cd.groupby("Alarm Name").size().to_dict().items()])
             if len(s_cd) > 0
             else ""
         )
-        ev_alarms = "; ".join(sorted(s_ev["Alarm Name"].dropna().unique()))
+        ev_alarms = "; ".join(sorted(ev_set))
 
         parts = []
         if sd_alarms:
@@ -306,10 +486,12 @@ def correlate_alarms(uploaded_files, master_df, prev_active_df, hd_user):
             parts.append(f"[ENVA] {ev_alarms}")
         all_combined = " | ".join(parts)
 
+        auto_rca, auto_diag = diagnose_site_alarm(service, sd_set, cd_set, ev_set)
+        tech_lbl = detect_tech(s_sd, s_cd) if service in ["Site Down", "Cell Down"] else "-"
+
         prev_rec = prev_map.get(sid, {})
-        auto_rca = "Power" if ev_alarms else ("Radio" if service == "Cell Down" else "Cek Power/Trans")
         prev_rca = str(prev_rec.get("RCA", "")).strip()
-        rca = prev_rca if prev_rca not in ["", "-", "None", "nan"] else auto_rca
+        rca = prev_rca if prev_rca not in ["", "-", "None", "nan", "Cek Power/Trans", "Blank"] else auto_rca
         detail = str(prev_rec.get("Detail_Problem", "")).strip()
         if detail in ["None", "nan", "-"]:
             detail = ""
@@ -327,8 +509,11 @@ def correlate_alarms(uploaded_files, master_df, prev_active_df, hd_user):
                 "SD_Alarms": sd_alarms or "-",
                 "CD_Alarms_All": cd_alarms or "-",
                 "CD_Cell_Count": len(s_cd),
+                "SD_NE_Count": len(s_sd),
+                "Tech": tech_lbl,
                 "Enva_Alarms": ev_alarms or "-",
                 "All_Alarms_Combined": all_combined,
+                "Diagnosa_Alarm": auto_diag,
                 "RCA": rca,
                 "Detail_Problem": detail,
                 "HD_User": hd_user,
@@ -337,19 +522,21 @@ def correlate_alarms(uploaded_files, master_df, prev_active_df, hd_user):
 
     res = pd.DataFrame(rows)
     if res.empty:
-        return res, update_ts, update_date
+        return res, pd.DataFrame(), update_ts, update_date
 
+    m_enriched = pd.DataFrame()
     if not master_df.empty and "Site_ID" in master_df.columns:
         m = master_df.copy()
         m["Site_ID"] = m["Site_ID"].astype(str).str.strip()
         m_cols = [
             "Site_ID", "Site_Name", "Area", "Sub_Cluster", "FME_Name",
             "PIC_Wali_Site_L1", "HP_PIC_Wali_Site_L1", "Priority",
-            "Priority_Site_Category", "Site_Class", "Main_Power", "Main_Transport",
+            "Priority_Site_Category", "Site_Class", "Simpul",
+            "Main_Power", "Main_Transport",
         ]
         avail = [c for c in m_cols if c in m.columns]
-        m_sub = m[avail].drop_duplicates("Site_ID").rename(columns={"Area": "Area_Master"})
-        res = res.merge(m_sub, on="Site_ID", how="left")
+        m_enriched = m[avail].drop_duplicates("Site_ID").rename(columns={"Area": "Area_Master"})
+        res = res.merge(m_enriched, on="Site_ID", how="left")
         if "Area_Master" in res.columns:
             res["Area"] = res["Area_Master"].where(
                 res["Area_Master"].notna() & (res["Area_Master"].astype(str).str.strip() != ""),
@@ -368,13 +555,309 @@ def correlate_alarms(uploaded_files, master_df, prev_active_df, hd_user):
 
     for col in [
         "Site_Name", "Sub_Cluster", "PIC_FME", "PIC_Wali_L1", "HP_PIC",
-        "Priority", "Priority_Site_Category", "Site_Class", "Main_Power", "Main_Transport",
+        "Priority", "Priority_Site_Category", "Site_Class", "Simpul",
+        "Main_Power", "Main_Transport",
     ]:
         if col not in res.columns:
             res[col] = "UNMAPPED"
         res[col] = res[col].fillna("UNMAPPED").replace("", "UNMAPPED")
 
-    return res[ORDERED_ACTIVE_COLS], update_ts, update_date
+    res["Hub_Status"] = res["Simpul"].apply(simpul_to_hub)
+
+    # Tabel detail ENVA per baris alarm (untuk WA Summary ENVA terpisah per jenis alarm)
+    enva_detail_df = pd.DataFrame()
+    if not ev.empty:
+        ev_c = ev.copy()
+        ev_c = ev_c.rename(columns={"Site ID": "Site_ID", "Area_File": "Area"})
+        ev_c["Duration_Hours"] = ev_c["First Occurred On"].apply(
+            lambda x: round((now_wib - x).total_seconds() / 3600.0, 2) if pd.notna(x) else 0.0
+        )
+        ev_c["Site_Is_Down"] = ev_c["Site_ID"].isin(sd_site_set)
+        ev_c["Status_Enva"] = ev_c.apply(
+            lambda r: describe_single_enva_alarm(r["Alarm Name"], r["Site_Is_Down"]), axis=1
+        )
+        if not m_enriched.empty:
+            ev_c = ev_c.merge(m_enriched, on="Site_ID", how="left")
+            if "Area_Master" in ev_c.columns:
+                ev_c["Area"] = ev_c["Area_Master"].where(
+                    ev_c["Area_Master"].notna() & (ev_c["Area_Master"].astype(str).str.strip() != ""),
+                    ev_c["Area"],
+                )
+        for c in ["Site_Name", "Sub_Cluster", "Site_Class", "Simpul", "Main_Power", "Priority"]:
+            if c not in ev_c.columns:
+                ev_c[c] = "UNMAPPED"
+            ev_c[c] = ev_c[c].fillna("UNMAPPED").replace("", "UNMAPPED")
+        ev_c["Hub_Status"] = ev_c["Simpul"].apply(simpul_to_hub)
+        ev_c = (
+            ev_c.sort_values("First Occurred On")
+            .drop_duplicates(subset=["Site_ID", "Alarm Name"], keep="first")
+            .reset_index(drop=True)
+        )
+        enva_detail_df = ev_c
+
+    extra_cols = ["Simpul", "Hub_Status", "Tech", "SD_NE_Count", "Diagnosa_Alarm"]
+    final_cols = ORDERED_ACTIVE_COLS + [c for c in extra_cols if c not in ORDERED_ACTIVE_COLS]
+    return res[final_cols], enva_detail_df, update_ts, update_date
+
+
+def enrich_loaded_active(active_df, master_df):
+    """Lengkapi kolom bantu (Simpul, Hub_Status, Diagnosa_Alarm) jika data diambil dari Google Sheets."""
+    if active_df.empty:
+        return active_df
+    df = active_df.copy()
+    if "Simpul" not in df.columns and not master_df.empty and "Site_ID" in master_df.columns and "Simpul" in master_df.columns:
+        s_map = master_df.drop_duplicates("Site_ID").set_index("Site_ID")["Simpul"].to_dict()
+        df["Simpul"] = df["Site_ID"].map(s_map).fillna("END SITE")
+    elif "Simpul" not in df.columns:
+        df["Simpul"] = "END SITE"
+    df["Hub_Status"] = df["Simpul"].apply(simpul_to_hub)
+    if "Tech" not in df.columns:
+        df["Tech"] = "4G,2G"
+    if "SD_NE_Count" not in df.columns:
+        df["SD_NE_Count"] = 2
+    if "Diagnosa_Alarm" not in df.columns:
+        diags = []
+        for _, r in df.iterrows():
+            sd_s = set(str(r.get("SD_Alarms", "")).split("; ")) - {"", "-"}
+            cd_s = set(str(r.get("CD_Alarms_All", "")).split("; ")) - {"", "-"}
+            ev_s = set(str(r.get("Enva_Alarms", "")).split("; ")) - {"", "-"}
+            _, d_txt = diagnose_site_alarm(r.get("Service_Status", "Site Down"), sd_s, cd_s, ev_s)
+            diags.append(d_txt)
+        df["Diagnosa_Alarm"] = diags
+    return df
+
+
+# --- 3 GENERATOR TEKS BROADCAST WHATSAPP TERPISAH ---
+def build_wa_enva(enva_df, active_df, area_filter, hub_filter, pic_header, upd_ts):
+    dt_obj = pd.to_datetime(upd_ts, errors="coerce")
+    date_str = dt_obj.strftime("%d-%b-%Y") if pd.notna(dt_obj) else datetime.now(WIB).strftime("%d-%b-%Y")
+    time_str = dt_obj.strftime("%H:%M") if pd.notna(dt_obj) else datetime.now(WIB).strftime("%H:%M")
+
+    if enva_df is None or enva_df.empty:
+        rows = []
+        for _, r in active_df.iterrows():
+            ev_raw = str(r.get("Enva_Alarms", "")).strip()
+            if ev_raw in ["", "-", "nan", "None"]:
+                continue
+            for al in [x.strip() for x in ev_raw.split(";") if x.strip()]:
+                rows.append({
+                    "Site_ID": r["Site_ID"],
+                    "Site_Name": r.get("Site_Name", "-"),
+                    "Area": r.get("Area", "-"),
+                    "Site_Class": r.get("Site_Class", "-"),
+                    "Main_Power": r.get("Main_Power", "-"),
+                    "Hub_Status": r.get("Hub_Status", "Non Hub site"),
+                    "Alarm Name": al,
+                    "First Occurred On": pd.to_datetime(r.get("Down_Time"), errors="coerce"),
+                    "Duration_Hours": pd.to_numeric(r.get("Duration_Hours", 0), errors="coerce"),
+                    "Site_Is_Down": r.get("Service_Status") == "Site Down",
+                    "Status_Enva": describe_single_enva_alarm(al, r.get("Service_Status") == "Site Down"),
+                })
+        sub = pd.DataFrame(rows)
+    else:
+        sub = enva_df.copy()
+
+    if sub.empty:
+        return "Tidak ada alarm ENVA aktif untuk filter yang dipilih."
+
+    if area_filter != "SEMUA AREA":
+        sub = sub[sub["Area"] == area_filter]
+    if hub_filter == "Hub Site Saja":
+        sub = sub[sub["Hub_Status"] == "Hub site"]
+    elif hub_filter == "Non Hub Saja":
+        sub = sub[sub["Hub_Status"] == "Non Hub site"]
+
+    if sub.empty:
+        return f"Tidak ada alarm ENVA aktif untuk filter ({area_filter} / {hub_filter})."
+
+    uniq_sites = sub.drop_duplicates("Site_ID")
+    hub_cnt = int((uniq_sites["Hub_Status"] == "Hub site").sum())
+    nonhub_cnt = int((uniq_sites["Hub_Status"] != "Hub site").sum())
+    scope_lbl = "Hubsite" if hub_filter == "Hub Site Saja" else area_filter
+
+    lines = [
+        f"Date : {date_str}",
+        f"Time : {time_str} WIB",
+        f"PIC : {pic_header}",
+        "------------------------------------------------------",
+        f"⚠️Summary ENVA {scope_lbl}: {len(sub)} Alarms⚠️",
+        f"💎Class : {count_class_summary(uniq_sites)}💎",
+        f"📡Hub/Nonhub : (Hub: {hub_cnt}, Nonhub: {nonhub_cnt})📡",
+        "",
+    ]
+
+    alarm_order = [
+        "MAINS FAIL",
+        "LOW BATT",
+        "INPUT POWER-OFF",
+        "GENSET FAIL",
+        "GENSET RUNNING",
+        "MODULE RECT FAIL",
+        "HIGH TEMP",
+    ]
+    sub["Alarm_Upper"] = sub["Alarm Name"].astype(str).str.upper().str.strip()
+    present_alarms = list(sub["Alarm_Upper"].unique())
+    ordered_alarms = [a for a in alarm_order if a in present_alarms] + sorted(
+        [a for a in present_alarms if a not in alarm_order]
+    )
+
+    for al_name in ordered_alarms:
+        grp = sub[sub["Alarm_Upper"] == al_name].copy()
+        grp["dur_num"] = pd.to_numeric(grp["Duration_Hours"], errors="coerce").fillna(0)
+        grp = grp.sort_values("dur_num", ascending=True)
+        lines.append(f"*{al_name}* : {len(grp)}")
+        for _, r in grp.iterrows():
+            occ = pd.to_datetime(r.get("First Occurred On"), errors="coerce")
+            occ_str = occ.strftime("%d-%b %H:%M") if pd.notna(occ) else "-"
+            cls_u = str(r.get("Site_Class", "-")).upper()
+            mp = str(r.get("Main_Power", "-"))
+            dur_s = fmt_duration_wa(r["dur_num"])
+            st_e = str(r.get("Status_Enva", ""))
+            lines.append(
+                f"- {occ_str} | *{r['Site_ID']}* {r['Site_Name']} | *{cls_u}* | {mp} | {dur_s} | {st_e}"
+            )
+        lines.append("")
+
+    return "\n".join(lines).strip()
+
+
+def build_wa_site_down(active_df, area_filter, sub_cluster_filter, prio_filter, pic_header, upd_ts):
+    sub = active_df[active_df["Service_Status"] == "Site Down"].copy()
+    if area_filter != "SEMUA AREA":
+        sub = sub[sub["Area"] == area_filter]
+    if sub_cluster_filter != "SEMUA SUB CLUSTER":
+        sub = sub[sub["Sub_Cluster"] == sub_cluster_filter]
+    if prio_filter != "SEMUA PRIORITY":
+        sub = sub[sub["Priority"] == prio_filter]
+
+    dt_obj = pd.to_datetime(upd_ts, errors="coerce")
+    date_str = dt_obj.strftime("%d-%b-%Y") if pd.notna(dt_obj) else datetime.now(WIB).strftime("%d-%b-%Y")
+    time_str = dt_obj.strftime("%H:%M") if pd.notna(dt_obj) else datetime.now(WIB).strftime("%H:%M")
+
+    if sub.empty:
+        return f"Date : {date_str}\nTime : {time_str} WIB\nPIC : {pic_header}\n------------------------------------------------------\n✅ Tidak ada Site Down aktif ({area_filter})."
+
+    sub["dur_num"] = pd.to_numeric(sub["Duration_Hours"], errors="coerce").fillna(0)
+    total_ne = int(pd.to_numeric(sub.get("SD_NE_Count", 2), errors="coerce").fillna(2).sum())
+    total_cell = int(pd.to_numeric(sub.get("CD_Cell_Count", 0), errors="coerce").fillna(0).sum())
+    hub_cnt = int((sub["Hub_Status"] == "Hub site").sum())
+    nonhub_cnt = int((sub["Hub_Status"] != "Hub site").sum())
+
+    pwr_cnt = int((sub["RCA"].astype(str).str.lower() == "power").sum())
+    trm_cnt = int((sub["RCA"].astype(str).str.lower() == "transmission").sum())
+
+    lines = [
+        f"Date : {date_str}",
+        f"Time : {time_str} WIB",
+        f"PIC : {pic_header}",
+        "------------------------------------------------------",
+        f"❗Total Site Down ({area_filter}): ({len(sub)} Site, {total_ne} NE, {total_cell} Cell)❗",
+        f"💎Class Down: {count_class_summary(sub)}💎",
+        f"📡Hub Down: (Hub: {hub_cnt}, Nonhub: {nonhub_cnt})📡",
+        f"🔎RCA Summary: (PWR: {pwr_cnt}, TRM: {trm_cnt}, Lainnya: {len(sub) - pwr_cnt - trm_cnt})",
+        "",
+    ]
+
+    buckets = [
+        ("Down > 1 Day", sub[sub["dur_num"] >= 24]),
+        ("Down 12-24 Hours", sub[(sub["dur_num"] >= 12) & (sub["dur_num"] < 24)]),
+        ("Down 6-12 Hours", sub[(sub["dur_num"] >= 6) & (sub["dur_num"] < 12)]),
+        ("Down 3-6 Hours", sub[(sub["dur_num"] >= 3) & (sub["dur_num"] < 6)]),
+        ("Down 0-3 Hours", sub[sub["dur_num"] < 3]),
+    ]
+
+    for b_title, b_df in buckets:
+        if b_df.empty:
+            continue
+        b_df = b_df.sort_values("dur_num", ascending=False)
+        b_ne = int(pd.to_numeric(b_df.get("SD_NE_Count", 2), errors="coerce").fillna(2).sum())
+        b_cell = int(pd.to_numeric(b_df.get("CD_Cell_Count", 0), errors="coerce").fillna(0).sum())
+        lines.append(f"*{b_title}* - _({len(b_df)} Sites, {b_ne} NE, {b_cell} Cell)_")
+        for _, r in b_df.iterrows():
+            tech = r.get("Tech", "4G,2G")
+            cls_u = str(r.get("Site_Class", "-")).upper()
+            mp = str(r.get("Main_Power", "-"))
+            hub_s = str(r.get("Hub_Status", "Non Hub site"))
+            dur_s = fmt_duration_wa(r["dur_num"])
+            pic_fme = str(r.get("PIC_FME", "-"))
+            diag = str(r.get("Diagnosa_Alarm", "-"))
+            rca_cd = rca_short_code(r.get("RCA", ""))
+            remark = str(r.get("Detail_Problem", "")).strip() or "-"
+            prio_cat = str(r.get("Priority_Site_Category", "-"))
+            lines.append(
+                f"- *{r['Site_ID']}* {r['Site_Name']}({tech}) | *{cls_u}* | {prio_cat} | {mp} | {hub_s} | "
+                f"{dur_s} | {r['Sub_Cluster']} | {pic_fme} | {diag} | *{rca_cd}* | {remark}"
+            )
+        lines.append("")
+
+    return "\n".join(lines).strip()
+
+
+def build_wa_cell_down(active_df, area_filter, sub_cluster_filter, prio_filter, pic_header, upd_ts):
+    sub = active_df[active_df["Service_Status"] == "Cell Down"].copy()
+    if area_filter != "SEMUA AREA":
+        sub = sub[sub["Area"] == area_filter]
+    if sub_cluster_filter != "SEMUA SUB CLUSTER":
+        sub = sub[sub["Sub_Cluster"] == sub_cluster_filter]
+    if prio_filter != "SEMUA PRIORITY":
+        sub = sub[sub["Priority"] == prio_filter]
+
+    dt_obj = pd.to_datetime(upd_ts, errors="coerce")
+    date_str = dt_obj.strftime("%d-%b-%Y") if pd.notna(dt_obj) else datetime.now(WIB).strftime("%d-%b-%Y")
+    time_str = dt_obj.strftime("%H:%M") if pd.notna(dt_obj) else datetime.now(WIB).strftime("%H:%M")
+
+    if sub.empty:
+        return f"Date : {date_str}\nTime : {time_str} WIB\nPIC : {pic_header}\n------------------------------------------------------\n✅ Tidak ada Pure Cell Down aktif ({area_filter})."
+
+    sub["dur_num"] = pd.to_numeric(sub["Duration_Hours"], errors="coerce").fillna(0)
+    total_cell = int(pd.to_numeric(sub.get("CD_Cell_Count", 0), errors="coerce").fillna(0).sum())
+    hub_cnt = int((sub["Hub_Status"] == "Hub site").sum())
+    nonhub_cnt = int((sub["Hub_Status"] != "Hub site").sum())
+
+    lines = [
+        f"Date : {date_str}",
+        f"Time : {time_str} WIB",
+        f"PIC : {pic_header}",
+        "------------------------------------------------------",
+        f"🟡Total Pure Cell Down ({area_filter}): ({len(sub)} Site, {total_cell} Cell)🟡",
+        f"💎Class Cell Down: {count_class_summary(sub)}💎",
+        f"📡Hub/Nonhub: (Hub: {hub_cnt}, Nonhub: {nonhub_cnt})📡",
+        "",
+    ]
+
+    buckets = [
+        ("Cell Down > 1 Day", sub[sub["dur_num"] >= 24]),
+        ("Cell Down 12-24 Hours", sub[(sub["dur_num"] >= 12) & (sub["dur_num"] < 24)]),
+        ("Cell Down 6-12 Hours", sub[(sub["dur_num"] >= 6) & (sub["dur_num"] < 12)]),
+        ("Cell Down 3-6 Hours", sub[(sub["dur_num"] >= 3) & (sub["dur_num"] < 6)]),
+        ("Cell Down 0-3 Hours", sub[sub["dur_num"] < 3]),
+    ]
+
+    for b_title, b_df in buckets:
+        if b_df.empty:
+            continue
+        b_df = b_df.sort_values("dur_num", ascending=False)
+        b_cell = int(pd.to_numeric(b_df.get("CD_Cell_Count", 0), errors="coerce").fillna(0).sum())
+        lines.append(f"*{b_title}* - _({len(b_df)} Sites, {b_cell} Cell)_")
+        for _, r in b_df.iterrows():
+            cls_u = str(r.get("Site_Class", "-")).upper()
+            mp = str(r.get("Main_Power", "-"))
+            hub_s = str(r.get("Hub_Status", "Non Hub site"))
+            dur_s = fmt_duration_wa(r["dur_num"])
+            pic_fme = str(r.get("PIC_FME", "-"))
+            all_al = str(r.get("All_Alarms_Combined", "-"))
+            diag = str(r.get("Diagnosa_Alarm", "-"))
+            rca_cd = rca_short_code(r.get("RCA", ""))
+            remark = str(r.get("Detail_Problem", "")).strip() or "-"
+            prio_cat = str(r.get("Priority_Site_Category", "-"))
+            lines.append(
+                f"- *{r['Site_ID']}* {r['Site_Name']} | *{cls_u}* | {prio_cat} | {mp} | {hub_s} | {dur_s} | {r['Sub_Cluster']} | {pic_fme}\n"
+                f"  ↳ All Alarms: {all_al}\n"
+                f"  ↳ Analisa: {diag} | *{rca_cd}* | Remark: {remark}"
+            )
+        lines.append("")
+
+    return "\n".join(lines).strip()
 
 
 # --- GENERATOR PNG SIAP CAPTURE & KIRIM WA ---
@@ -392,7 +875,7 @@ def generate_capture_png(df_in, update_ts, hd_user):
     )
     ax_hdr.text(
         0.02, 0.24,
-        f"Update: {update_ts} WIB   |   Petugas HD: {hd_user}   |   Kotawaringin Raya & Ketapang",
+        f"Update: {update_ts} WIB   |   PIC HD: {hd_user}   |   Kotawaringin Raya & Ketapang",
         color="#CBD5E1", fontsize=10.5, va="center",
     )
 
@@ -502,72 +985,28 @@ def generate_capture_png(df_in, update_ts, hd_user):
     return buf.getvalue()
 
 
-# --- GENERATOR TEKS BROADCAST WHATSAPP ---
-def build_wa_broadcast(df, area_filter, service_filter, sub_cluster_filter, prio_filter, hd_user):
-    sub = df.copy()
-    if area_filter != "SEMUA AREA":
-        sub = sub[sub["Area"] == area_filter]
-    if service_filter != "SEMUA SERVICE":
-        sub = sub[sub["Service_Status"] == service_filter]
-    if sub_cluster_filter != "SEMUA SUB CLUSTER":
-        sub = sub[sub["Sub_Cluster"] == sub_cluster_filter]
-    if prio_filter != "SEMUA PRIORITY":
-        sub = sub[sub["Priority"] == prio_filter]
-
-    ts = sub["Update_Timestamp"].iloc[0] if not sub.empty else datetime.now(WIB).strftime("%Y-%m-%d %H:%M")
-    sd_cnt = len(sub[sub["Service_Status"] == "Site Down"])
-    cd_cnt = len(sub[sub["Service_Status"] == "Cell Down"])
-    ev_cnt = len(sub[sub["Service_Status"] == "Enva Only"])
-    sd_cd = sub[sub["Service_Status"].isin(["Site Down", "Cell Down"])]
-    p1_cnt = len(sd_cd[sd_cd["Priority"] == "P1"])
-    p2_cnt = len(sd_cd[sd_cd["Priority"] == "P2"])
-    p3_cnt = len(sd_cd[sd_cd["Priority"] == "P3"])
-
-    lines = [
-        f"🚨 *NETWORK MONITORING UPDATE - {area_filter}* 🚨",
-        f"⏰ Update : {ts} WIB | 👤 HD : {hd_user}",
-        f"📊 *SUMMARY* : Site Down: *{sd_cnt}* | Cell Down: *{cd_cnt}* | Enva Only: *{ev_cnt}*",
-        f"🎯 *PRIORITY (SD+CD)* : P1: *{p1_cnt}* | P2: *{p2_cnt}* | P3: *{p3_cnt}*",
-        "",
-    ]
-
-    prio_rank = {"P1": 1, "P2": 2, "P3": 3, "UNMAPPED": 4}
-    sub["p_rank"] = sub["Priority"].map(prio_rank).fillna(5)
-    sub["dur_num"] = pd.to_numeric(sub["Duration_Hours"], errors="coerce").fillna(0)
-    sub = sub.sort_values(["Service_Status", "p_rank", "dur_num"], ascending=[False, True, False])
-
-    for svc in ["Site Down", "Cell Down", "Enva Only"]:
-        grp = sub[sub["Service_Status"] == svc]
-        if grp.empty:
-            continue
-        icon = "🔴" if svc == "Site Down" else ("🟡" if svc == "Cell Down" else "⚡")
-        lines.append(f"{icon} *{svc.upper()} ({len(grp)} Site)*")
-        for idx, (_, r) in enumerate(grp.iterrows(), 1):
-            lines.append(
-                f"{idx}. *{r['Site_ID']} - {r['Site_Name']}* ({r['Sub_Cluster']})\n"
-                f"   • Cat: {r['Priority_Site_Category']} | Durasi: *{r['Duration_Hours']} Jam* (Down: {r['Down_Time']})\n"
-                f"   • PIC: {r['PIC_FME']}\n"
-                f"   • Alarm: {r['All_Alarms_Combined']}\n"
-                f"   • RCA: *{r['RCA']}* | Remark: {r['Detail_Problem'] or '-'}"
-            )
-        lines.append("")
-    return "\n".join(lines)
-
-
 # ================= TOP BAR (TANPA SIDEBAR) =================
 sh, conn_err = connect_gsheet()
 
-top_l, top_hd, top_ref, top_stat = st.columns([3.0, 1.0, 1.0, 1.3])
+top_l, top_hd, top_pic, top_ref, top_stat = st.columns([2.5, 0.9, 1.5, 0.85, 1.15])
 with top_l:
     st.markdown("### 📡 Helpdesk Auto-Broadcast — NOP Pangkalan Bun")
 with top_hd:
-    hd_user = st.selectbox("Shift HD", ["HD 1", "HD 2", "HD 3", "HD 4"], label_visibility="collapsed")
+    hd_user = st.selectbox("Shift HD", list(HD_PRESETS.keys()), label_visibility="collapsed")
+with top_pic:
+    pic_wa_info = st.text_input(
+        "Nama & HP PIC HD",
+        value=f"{hd_user}",
+        placeholder="Contoh: RIDHA (082352506482)",
+        label_visibility="collapsed",
+    )
 with top_ref:
     if st.button("🔄 Refresh", use_container_width=True, help="Tarik data terbaru dari Google Sheets"):
         if sh is not None:
             st.session_state["master_df"] = read_tab(sh, "Master_Site")
             st.session_state["active_df"] = read_tab(sh, "Active_Monitoring")
             st.session_state.pop("draft_df", None)
+            st.session_state.pop("enva_detail_df", None)
             st.session_state.pop("last_file_sig", None)
             st.rerun()
 with top_stat:
@@ -594,13 +1033,13 @@ prev_active_df = st.session_state["active_df"]
 
 # ================= 4 TAB UTAMA =================
 tab_up, tab_bc, tab_hist, tab_master = st.tabs([
-    "1️⃣ Drop Alarm & Save",
+    "1️⃣ Drop Alarm & Analisa",
     "2️⃣ Capture & Broadcast WA",
     "3️⃣ History Down/Up",
     "4️⃣ Master Data",
 ])
 
-# ---------- TAB 1: DROP ALARM RUTIN, EDIT REMARK, SAVE ----------
+# ---------- TAB 1: DROP ALARM RUTIN, ANALISA VALID, EDIT REMARK, SAVE ----------
 with tab_up:
     st.markdown("**Drop berkala 6 file Excel alarm** *(Site Down, Cell Down, Enva — Pangkalan Bun & Ketapang)*:")
     files = st.file_uploader(
@@ -613,23 +1052,39 @@ with tab_up:
     if files:
         file_sig = tuple(sorted((f.name, f.size) for f in files))
         if st.session_state.get("last_file_sig") != file_sig:
-            corr_df, upd_ts, upd_date = correlate_alarms(files, master_df, prev_active_df, hd_user)
+            corr_df, enva_det_df, upd_ts, upd_date = correlate_alarms(files, master_df, prev_active_df, hd_user)
             st.session_state["draft_df"] = corr_df
+            st.session_state["enva_detail_df"] = enva_det_df
             st.session_state["upd_ts"] = upd_ts
             st.session_state["upd_date"] = upd_date
             st.session_state["last_file_sig"] = file_sig
             st.toast(f"Berhasil korelasi {len(corr_df)} site dari {len(files)} file alarm!", icon="✅")
 
-    work_df = st.session_state.get("draft_df", prev_active_df)
+    work_df = st.session_state.get("draft_df")
+    if work_df is None:
+        work_df = enrich_loaded_active(prev_active_df, master_df)
 
     if work_df.empty:
         st.info("Belum ada data alarm aktif. Drop 6 file Excel alarm di atas (dan pastikan Master Data sudah ter-sync di tab 4️⃣).")
     else:
-        c1, c2, c3, c4 = st.columns([1.2, 1.2, 1.3, 1.6])
+        sd_only = work_df[work_df["Service_Status"] == "Site Down"]
+        sd_pwr = len(sd_only[sd_only["RCA"] == "Power"])
+        sd_trm = len(sd_only[sd_only["RCA"] == "Transmission"])
+        cd_only = work_df[work_df["Service_Status"] == "Cell Down"]
+        ev_only = work_df[work_df["Service_Status"] == "Enva Only"]
+
+        m1, m2, m3, m4, m5 = st.columns(5)
+        m1.metric("🔴 Site Down Total", len(sd_only))
+        m2.metric("⚡ SD -> Power (Enva Match)", sd_pwr)
+        m3.metric("📡 SD -> Transmisi / Impact", sd_trm)
+        m4.metric("🟡 Pure Cell Down", len(cd_only))
+        m5.metric("🔋 Enva Only (Preventive)", len(ev_only))
+
+        c1, c2, c3, c4 = st.columns([1.2, 1.2, 1.2, 1.7])
         f_area = c1.selectbox("Filter Area", ["SEMUA", "KOTAWARINGIN RAYA", "KETAPANG"])
         f_svc = c2.selectbox("Filter Service", ["Site Down", "Cell Down", "Enva Only", "SEMUA"])
         f_prio = c3.selectbox("Filter Priority", ["SEMUA", "P1", "P2", "P3", "UNMAPPED"])
-        search_q = c4.text_input("Cari Site ID / Sub Cluster", placeholder="Contoh: NIK004 / LAMANDAU")
+        search_q = c4.text_input("Cari Site ID / Sub Cluster / Diagnosa", placeholder="Contoh: NIK004 / LAMANDAU / Genset")
 
         view_df = work_df.copy()
         if f_area != "SEMUA":
@@ -643,12 +1098,14 @@ with tab_up:
             view_df = view_df[
                 view_df["Site_ID"].astype(str).str.upper().str.contains(q, na=False)
                 | view_df["Sub_Cluster"].astype(str).str.upper().str.contains(q, na=False)
+                | view_df["Diagnosa_Alarm"].astype(str).str.upper().str.contains(q, na=False)
             ]
 
         show_cols = [
             "Area", "Site_ID", "Site_Name", "Sub_Cluster", "Service_Status",
-            "Priority", "Priority_Site_Category", "Down_Time", "Duration_Hours",
-            "PIC_FME", "All_Alarms_Combined", "RCA", "Detail_Problem",
+            "Priority", "Priority_Site_Category", "Hub_Status", "Down_Time",
+            "Duration_Hours", "PIC_FME", "All_Alarms_Combined",
+            "Diagnosa_Alarm", "RCA", "Detail_Problem",
         ]
         avail_show = [c for c in show_cols if c in view_df.columns]
 
@@ -660,10 +1117,11 @@ with tab_up:
             column_config={
                 "RCA": st.column_config.SelectboxColumn(
                     "RCA",
-                    options=["Power", "Transmission", "Radio", "3rd Party", "Others", "Cek Power/Trans"],
+                    options=["Power", "Transmission", "Radio", "3rd Party", "Others"],
                     required=True,
                 ),
                 "Detail_Problem": st.column_config.TextColumn("Detail Problem (Remark HD)", width="large"),
+                "Diagnosa_Alarm": st.column_config.TextColumn("Auto-Diagnosa (SD vs Enva)", width="large"),
                 "All_Alarms_Combined": st.column_config.TextColumn("Semua Alarm (1 Site)", width="large"),
                 "Duration_Hours": st.column_config.NumberColumn("Durasi (Jam)", format="%.2f"),
             },
@@ -689,14 +1147,10 @@ with tab_up:
             ed_idx = edited_df.set_index("Site_ID")
             full_df.loc[ed_idx.index, ["RCA", "Detail_Problem"]] = ed_idx[["RCA", "Detail_Problem"]]
             full_df.reset_index(inplace=True)
-            for col in ORDERED_ACTIVE_COLS:
-                if col not in full_df.columns:
-                    full_df[col] = ""
-            full_df = full_df[ORDERED_ACTIVE_COLS]
             st.session_state["draft_df"] = full_df
 
             if apply_local:
-                st.success("Remark diterapkan! Langsung buka tab **2️⃣ Capture & Broadcast WA**.")
+                st.success("Remark diterapkan! Silakan buka tab **2️⃣ Capture & Broadcast WA**.")
 
             if save_gs and sh is not None:
                 with st.spinner("Menyimpan ke Google Sheets..."):
@@ -710,7 +1164,6 @@ with tab_up:
                     curr_ids = set(full_df["Site_ID"])
                     recovered_ids = prev_ids - curr_ids
 
-                    # 1) Catat site yang baru UP (CLOSED / UP)
                     if recovered_ids and not prev_active_df.empty:
                         for _, r in prev_active_df[prev_active_df["Site_ID"].isin(recovered_ids)].iterrows():
                             d_start = pd.to_datetime(r.get("Down_Time"), errors="coerce")
@@ -733,7 +1186,6 @@ with tab_up:
                                 "Last_Updated_At": now_str, "HD_User": hd_user,
                             })
 
-                    # 2) Catat log OPEN terbaru untuk Site Down & Cell Down
                     for _, r in full_df[full_df["Service_Status"].isin(["Site Down", "Cell Down"])].iterrows():
                         hist_rows.append({
                             "Incident_ID": f"INC-{now_dt.replace('-', '')}-{r['Site_ID']}",
@@ -751,7 +1203,6 @@ with tab_up:
                     if hist_rows:
                         append_tab_rows(sh, "History_Log", pd.DataFrame(hist_rows), ORDERED_HIST_COLS)
 
-                    # 3) Rekap Snapshot_History per jam
                     snap_rows = []
                     for area_val in ["KOTAWARINGIN RAYA", "KETAPANG"]:
                         a_df = full_df[full_df["Area"] == area_val]
@@ -781,9 +1232,13 @@ with tab_up:
                         f"Tersimpan ke Google Sheets! ({len(recovered_ids)} site tercatat CLOSED/UP, snapshot {now_str} terekam)."
                     )
 
-# ---------- TAB 2: CAPTURE SUMMARY & AUTO-BROADCAST WA ----------
+# ---------- TAB 2: CAPTURE SUMMARY & 3 BROADCAST WA TERPISAH ----------
 with tab_bc:
-    b_df = st.session_state.get("draft_df", prev_active_df)
+    b_df = st.session_state.get("draft_df")
+    if b_df is None:
+        b_df = enrich_loaded_active(prev_active_df, master_df)
+    enva_det = st.session_state.get("enva_detail_df", pd.DataFrame())
+
     if b_df.empty:
         st.info("Belum ada data untuk di-capture atau di-broadcast. Drop file alarm di tab 1️⃣ terlebih dahulu.")
     else:
@@ -796,7 +1251,7 @@ with tab_bc:
                     NETWORK MONITORING SUMMARY — NOP PANGKALAN BUN
                 </div>
                 <div style="font-size:13px; color:#cbd5e1; margin-top:3px;">
-                    ⏰ Update: <b>{upd_lbl} WIB</b> &nbsp;|&nbsp; 👤 Petugas: <b>{hd_user}</b> &nbsp;|&nbsp; Area: Kotawaringin Raya & Ketapang
+                    ⏰ Update: <b>{upd_lbl} WIB</b> &nbsp;|&nbsp; 👤 PIC: <b>{pic_wa_info}</b> &nbsp;|&nbsp; Area: Kotawaringin Raya & Ketapang
                 </div>
             </div>
             """,
@@ -854,7 +1309,7 @@ with tab_bc:
                 else:
                     st.caption("Tidak ada Site Down / Cell Down aktif.")
 
-        png_bytes = generate_capture_png(b_df, upd_lbl, hd_user)
+        png_bytes = generate_capture_png(b_df, upd_lbl, pic_wa_info)
         dl_col1, dl_col2 = st.columns([1.6, 3.4])
         with dl_col1:
             st.download_button(
@@ -870,21 +1325,56 @@ with tab_bc:
                 st.image(png_bytes, use_container_width=True)
 
         st.divider()
-        st.subheader("📲 Generate Teks Broadcast WhatsApp")
-        bc1, bc2, bc3, bc4 = st.columns(4)
-        b_area = bc1.selectbox("Area BC", ["SEMUA AREA", "KOTAWARINGIN RAYA", "KETAPANG"])
-        b_svc = bc2.selectbox("Service BC", ["Site Down", "Cell Down", "Enva Only", "SEMUA SERVICE"])
+        st.subheader("📲 Broadcast WhatsApp Terpisah (Site Down | Cell Down | ENVA)")
+
+        f1, f2, f3, f4 = st.columns(4)
+        b_area = f1.selectbox("Area BC", ["SEMUA AREA", "KOTAWARINGIN RAYA", "KETAPANG"])
         sub_clusters = ["SEMUA SUB CLUSTER"] + sorted(b_df["Sub_Cluster"].astype(str).unique().tolist())
-        b_sc = bc3.selectbox("Sub Cluster BC", sub_clusters)
-        b_prio = bc4.selectbox("Priority BC", ["SEMUA PRIORITY", "P1", "P2", "P3", "UNMAPPED"])
+        b_sc = f2.selectbox("Sub Cluster BC (SD/CD)", sub_clusters)
+        b_prio = f3.selectbox("Priority BC (SD/CD)", ["SEMUA PRIORITY", "P1", "P2", "P3", "UNMAPPED"])
+        b_hub_enva = f4.selectbox("Filter ENVA", ["Semua Site ENVA", "Hub Site Saja", "Non Hub Saja"])
 
-        wa_text = build_wa_broadcast(b_df, b_area, b_svc, b_sc, b_prio, hd_user)
-        wa_link = f"https://wa.me/?text={urllib.parse.quote(wa_text)}"
+        wa_tab_sd, wa_tab_cd, wa_tab_ev = st.tabs([
+            "🔴 1. BC Site Down (Per Durasi)",
+            "🟡 2. BC Cell Down (All Alarms)",
+            "⚠️ 3. BC Summary ENVA (Per Alarm)",
+        ])
 
-        act_l, act_r = st.columns([1.4, 3.6])
-        act_l.link_button("📲 Buka Langsung di WhatsApp", wa_link, use_container_width=True, type="primary")
-        act_r.caption("Klik ikon salin (pojok kanan atas kotak di bawah) untuk copy teks BC ke grup WA.")
-        st.code(wa_text, language=None)
+        with wa_tab_sd:
+            wa_sd = build_wa_site_down(b_df, b_area, b_sc, b_prio, pic_wa_info, upd_lbl)
+            c_l, c_r = st.columns([1.4, 3.6])
+            c_l.link_button(
+                "📲 Kirim BC Site Down ke WA",
+                f"https://wa.me/?text={urllib.parse.quote(wa_sd)}",
+                use_container_width=True,
+                type="primary",
+            )
+            c_r.caption("Klik ikon copy di pojok kanan atas kotak di bawah untuk salin cepat ke grup WA.")
+            st.code(wa_sd, language=None)
+
+        with wa_tab_cd:
+            wa_cd = build_wa_cell_down(b_df, b_area, b_sc, b_prio, pic_wa_info, upd_lbl)
+            c_l, c_r = st.columns([1.4, 3.6])
+            c_l.link_button(
+                "📲 Kirim BC Cell Down ke WA",
+                f"https://wa.me/?text={urllib.parse.quote(wa_cd)}",
+                use_container_width=True,
+                type="primary",
+            )
+            c_r.caption("Menampilkan seluruh alarm Cell Down + Enva dalam 1 site agar analisa cepat terbaca.")
+            st.code(wa_cd, language=None)
+
+        with wa_tab_ev:
+            wa_ev = build_wa_enva(enva_det, b_df, b_area, b_hub_enva, pic_wa_info, upd_lbl)
+            c_l, c_r = st.columns([1.4, 3.6])
+            c_l.link_button(
+                "📲 Kirim BC ENVA ke WA",
+                f"https://wa.me/?text={urllib.parse.quote(wa_ev)}",
+                use_container_width=True,
+                type="primary",
+            )
+            c_r.caption("Dipisah per kategori alarm (MAINS FAIL, LOW BATT, INPUT POWER-OFF, GENSET FAIL, GENSET RUNNING).")
+            st.code(wa_ev, language=None)
 
 # ---------- TAB 3: HISTORY DOWN/UP & TREN PER JAM ----------
 with tab_hist:
